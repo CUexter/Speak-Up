@@ -12,6 +12,7 @@
 #include "Types.h"
 #include "SpellRoster.h"
 #include "CommandGrammar.h"
+#include "PersonalVoice.h"
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -31,9 +32,6 @@ namespace VSC
         void RefreshGrammar(bool a_force = false);
         void RegisterEvents();  // SpellsLearned + transform sinks (main thread)
 
-        // Called by the recognizer on the mic thread with a recognized phrase.
-        void OnPhraseRecognized(const std::string& phrase);
-
         // Dump the LIVE grammar (phrase -> command) to the log (dev key).
         void DumpGrammar();
 
@@ -48,7 +46,8 @@ namespace VSC
     private:
         VoiceController() = default;
 
-        void HandleResult(const std::string& rawPhrase);
+        void HandleResult(const std::string& rawPhrase, std::span<const float> audio);
+        PersonalVoice::Profile _personalVoice;  // loaded before the consumer thread starts
         // Dispatch a phrase that is already normalized and known to exist in the
         // exact-match tables (phraseMap / global commands / wait phrases).
         // Called by HandleResult directly AND by the fuzzy branch to avoid recursion.

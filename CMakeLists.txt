@@ -36,6 +36,16 @@ endif()
 find_package(CommonLibSSE REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 
+add_library(PersonalVoice STATIC src/PersonalVoice.cpp)
+target_compile_definitions(PersonalVoice PRIVATE NOMINMAX)
+target_include_directories(PersonalVoice PUBLIC src)
+target_link_libraries(PersonalVoice PRIVATE nlohmann_json::nlohmann_json)
+
+add_executable(SpeakUpTrainer tools/SpeakUpTrainer.cpp)
+target_include_directories(SpeakUpTrainer PRIVATE src/extern)
+target_compile_definitions(SpeakUpTrainer PRIVATE NOMINMAX)
+target_link_libraries(SpeakUpTrainer PRIVATE PersonalVoice nlohmann_json::nlohmann_json winmm)
+
 # User-facing plugin name (DLL + log + SKSE version data). The internal CMake
 # project/target stays VoiceSpellcasting; only the OUTPUT_NAME differs.
 set(PLUGIN_NAME "SpeakUp")
@@ -90,7 +100,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/extern
 )
-target_link_libraries(${PROJECT_NAME} PRIVATE CommonLibSSE::CommonLibSSE nlohmann_json::nlohmann_json winmm)
+target_link_libraries(${PROJECT_NAME} PRIVATE CommonLibSSE::CommonLibSSE nlohmann_json::nlohmann_json PersonalVoice winmm)
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 
 set_target_properties(${PROJECT_NAME} PROPERTIES

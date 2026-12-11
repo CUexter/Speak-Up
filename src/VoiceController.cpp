@@ -6,6 +6,7 @@
 #include "PhraseNormalize.h"
 #include "GlobalCommands.h"
 #include "FuzzyMatch.h"
+#include "TestRoster.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -525,6 +526,7 @@ namespace VSC
             cs.shoutKeyDX = (sc > 0) ? static_cast<std::uint32_t>(sc) : 0x39u;
         }
         SetCastSettings(cs);
+        if (!_fuzzyCandidates.empty()) PushHotwords();  // refresh preview settings on INI/MCM changes
 
         // Log only on first load / when something changed (avoids 3s ticker spam).
         std::string snapshot = std::to_string(_defaultCast) + "|" + HandName(_equipHand) + "|" +
@@ -566,9 +568,16 @@ namespace VSC
 
         logger::info("[voice] starting recognizer (open-vocab + fuzzy match, threshold={:.2f})",
             _sherpaMatchThreshold);
-        SherpaRecognizer::Get().Start([](const std::string& phrase) {
-            VoiceController::Get().OnPhraseRecognized(phrase);
-        });
+        try {
+            _personalVoice = PersonalVoice::Load(PersonalVoice::Directory());
+            logger::info("[training] loaded {} transcript corrections and {} acoustic commands",
+                _personalVoice.aliases.size(), _personalVoice.commands.size());
+        } catch (const std::exception& e) {
+            logger::warn("[training] cannot read personal profile: {}", e.what());
+        }
+        SherpaRecognizer::Get().Start([this](const std::string& phrase, std::span<const float> audio) {
+            HandleResult(phrase, audio);
+        }, !_personalVoice.commands.empty());
     }
 
     void VoiceController::RegisterEvents()
@@ -667,6 +676,20 @@ namespace VSC
             logger::info("[voice] hotwords: {} phrases, score {:.2f}", n, score);
         }
         SherpaRecognizer::Get().SetHotwords(text, score, enabled && !text.empty());
+        if (!_fuzzyCandidates.empty()) {
+            try {
+                TestRoster snapshot;
+                snapshot.source = "last loaded character (" + std::to_string(_roster.size()) + " roster entries)";
+                snapshot.candidates = _fuzzyCandidates;
+                for (const auto& entry : _phraseMap) snapshot.exact.insert(entry.first);
+                snapshot.hotwords = std::move(text);
+                snapshot.hotwordScore = score;
+                snapshot.threshold = _sherpaMatchThreshold;
+                WriteTestRoster(snapshot);
+            } catch (const std::exception& e) {
+                logger::warn("[training] could not save standalone test roster: {}", e.what());
+            }
+        }
     }
 
     void VoiceController::RestartRecognizer()
@@ -1045,6 +1068,7 @@ namespace VSC
         std::vector<std::string> sorted = grammar.phrases;
         std::sort(sorted.begin(), sorted.end());
         if (sorted == _lastPhrasesSorted) {
+            PushHotwords();  // the exact table may change beyond the capped fuzzy list
             logger::info("[voice] grammar unchanged ({} phrases) — no rebuild", sorted.size());
             return;
         }
@@ -1068,11 +1092,6 @@ namespace VSC
             }
             logger::info("[voice] conflicting phrases (kept first, dropped rest): {}", list);
         }
-    }
-
-    void VoiceController::OnPhraseRecognized(const std::string& phrase)
-    {
-        HandleResult(phrase);
     }
 
     // DispatchExact — runs the exact-match lookup tables (global commands, wait
@@ -1137,12 +1156,12 @@ namespace VSC
                 target.stanceOrigin);  // marshals to main thread
     }
 
-    void VoiceController::HandleResult(const std::string& rawPhrase)
+    void VoiceController::HandleResult(const std::string& rawPhrase, std::span<const float> audio)
     {
         // Normalize the recognized text the same way map keys were built so a stray
         // case/space can't cause a silent miss.
         const std::string phrase = NormalizePhrase(rawPhrase);
-        if (phrase.empty()) return;
+        if (phrase.empty() && audio.empty()) return;
 
         // Open-vocab transcripts rarely match a command phrase exactly, so check the
         // exact-match tables first, then fall back to the phonetic + edit-distance fuzzy
@@ -1165,6 +1184,29 @@ namespace VSC
             DispatchExact(phrase);
             return;
         }
+
+        std::string learned;
+        if (auto it = _personalVoice.aliases.find(phrase); it != _personalVoice.aliases.end())
+            learned = it->second;
+        else if (!audio.empty() && EffectiveListening() && _gameReady.load())
+            learned = PersonalVoice::Match(PersonalVoice::Features(audio), _personalVoice.commands);
+        if (!learned.empty()) {
+            // Learned commands only target the live spell/shout/power grammar. A
+            // missing target must not fall through to a different, fuzzy action.
+            {
+                std::lock_guard lock(_mapMutex);
+                if (!_phraseMap.contains(learned) || GlobalCommandPhrases().contains(learned) ||
+                    ParseWaitHours(learned) > 0) {
+                    logger::info("[training] '{}' -> '{}' unavailable", phrase, learned);
+                    return;
+                }
+            }
+            logger::info("[training] {} '{}' -> '{}'",
+                _personalVoice.aliases.contains(phrase) ? "transcript" : "audio", phrase, learned);
+            DispatchExact(learned);
+            return;
+        }
+        if (phrase.empty()) return;
 
         // Fuzzy fallback. _fuzzyCandidates is written on the main thread in RefreshGrammar
         // and read here on the mic thread.  The worst case is a torn read on a refresh

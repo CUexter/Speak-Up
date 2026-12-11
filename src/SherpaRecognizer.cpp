@@ -1,5 +1,6 @@
 #include "PCH.h"
 #include "SherpaRecognizer.h"
+#include "PersonalVoice.h"
 #include "MicCapture.h"
 
 #include <Windows.h>
@@ -76,6 +77,11 @@ namespace VSC
                 std::error_code rEc;
                 const auto rel = std::filesystem::relative(it->path(), dest, rEc);
                 if (rEc || rel.empty()) { itEc.clear(); continue; }
+                // This directory is user data, not a staged model asset.
+                if (rel == L"PersonalVoice") {
+                    it.disable_recursion_pending();
+                    continue;
+                }
                 std::error_code sEc;
                 if (!std::filesystem::exists(src / rel, sEc)) {
                     orphans.push_back(it->path());
@@ -95,6 +101,10 @@ namespace VSC
         bool SyncTree(const std::filesystem::path& src, const std::filesystem::path& dest)
         {
             std::error_code ec;
+            if (!std::filesystem::is_directory(src, ec)) {
+                logger::error("[sherpa] source asset directory missing: {}", src.string());
+                return false;
+            }
             std::filesystem::create_directories(dest, ec);
             MirrorPrune(src, dest);  // make dest exactly mirror the installed build
             std::filesystem::copy(src, dest,
@@ -259,10 +269,11 @@ namespace VSC
     // Public API
     // =========================================================================
 
-    void SherpaRecognizer::Start(PhraseHandler a_onPhrase)
+    void SherpaRecognizer::Start(PhraseHandler a_onPhrase, bool collectAudio)
     {
         if (_started.exchange(true)) return;
         _onPhrase = std::move(a_onPhrase);
+        _collectAudio = collectAudio;
         _worker = std::thread([this] { WorkerLoop(); });
     }
 
@@ -494,7 +505,11 @@ namespace VSC
 
     bool SherpaRecognizer::InitEngine()
     {
-        const auto src  = PluginDir() / "SpeakUp";
+        auto src = PluginDir() / "SpeakUp";
+        // A DLL-only MO2 override can have a physical module path in a different
+        // mod. Resolve the base mod's assets via the game's virtual Data tree.
+        std::error_code srcError;
+        if (!std::filesystem::is_directory(src, srcError)) src = L"Data/SKSE/Plugins/SpeakUp";
         const auto dest = RealDestDir();
         if (dest.empty()) {
             logger::error("[sherpa] LOCALAPPDATA not set — cannot stage assets");
@@ -522,35 +537,8 @@ namespace VSC
 
         // Build the paths for the int8 model files.
         const std::string mdir = modelDir.string();
-        const std::string enc = mdir + "\\encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-        const std::string dec = mdir + "\\decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-        const std::string joi = mdir + "\\joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-        const std::string tok = mdir + "\\tokens.txt";
-
-        // Configure the online recognizer with endpoint detection enabled.
-        // Persist string backing storage in _cfgStorage so the C pointers remain
-        // valid for self-heal RebuildRecognizer() calls after InitEngine() returns.
-        _cfgStorage.enc = enc;
-        _cfgStorage.dec = dec;
-        _cfgStorage.joi = joi;
-        _cfgStorage.tok = tok;
-
-        memset(&_cfg, 0, sizeof(_cfg));
-        _cfg.feat_config.sample_rate             = 16000;
-        _cfg.feat_config.feature_dim             = 80;
-        _cfg.model_config.transducer.encoder     = _cfgStorage.enc.c_str();
-        _cfg.model_config.transducer.decoder     = _cfgStorage.dec.c_str();
-        _cfg.model_config.transducer.joiner      = _cfgStorage.joi.c_str();
-        _cfg.model_config.tokens                 = _cfgStorage.tok.c_str();
-        _cfg.model_config.provider               = "cpu";
-        _cfg.model_config.num_threads            = 1;
-        // modified_beam_search keeps several hypotheses per step instead of committing to
-        // the single best token (greedy), which is noticeably more accurate on multi-word
-        // phrases and proper nouns (spell names, dragon words) for a negligible CPU cost.
-        // max_active_paths is the beam width; 0 (from the memset) would be invalid, so set
-        // the sherpa default of 4 explicitly.
-        _cfg.decoding_method                     = "modified_beam_search";
-        _cfg.max_active_paths                    = 4;
+        _cfgStorage.SetPaths(modelDir);
+        _cfg = _cfgStorage.Config();
         _cfg.enable_endpoint                     = 1;
         // Trailing-silence thresholds ("responsiveness"/"sensitivity") — lower = less
         // delay between finishing the phrase and the cast. rule2 fires after speech + a
@@ -598,7 +586,7 @@ namespace VSC
         }
 
         logger::info("[sherpa] creating recognizer (decoding={}, hotwords={}, enc={} ...)",
-                     _cfg.decoding_method, hotwordsOn ? "on" : "off", enc);
+                     _cfg.decoding_method, hotwordsOn ? "on" : "off", _cfgStorage.enc);
         _rec = SafeCreateRecognizer(_sherpa.CreateOnlineRecognizer, &_cfg);
         if (!_rec && hotwordsOn) {
             // Hotwords (or a bad bpe.vocab) may have broken creation — retry WITHOUT them so
@@ -724,6 +712,8 @@ namespace VSC
     {
         // Scratch buffer for float conversion.
         std::vector<float> floatBuf;
+        std::vector<float> utterance;
+        bool discardAudio = false;
 
         for (;;) {
             // ---- Wait for audio (or shutdown) -----------------------------------
@@ -750,6 +740,7 @@ namespace VSC
             // ---- Feed audio + decode + endpoint check (all under _gate) ---------
             std::string transcript;
             bool fault = false;
+            bool endpoint = false;
             {
                 std::lock_guard<std::mutex> lk(_gate);
                 if (!_rec || !_stream) continue;
@@ -788,6 +779,7 @@ namespace VSC
                             logger::warn("[sherpa] IsEndpoint SEH fault");
                             fault = true;
                         } else if (ep > 0) {
+                            endpoint = true;
                             // Get result.
                             const SherpaOnnxOnlineRecognizerResult* r =
                                 SafeGetResult(_sherpa.GetOnlineStreamResult, _rec, _stream);
@@ -807,6 +799,8 @@ namespace VSC
 
             // ---- Self-heal after consecutive faults (mirrors Recognizer) --------
             if (fault) {
+                utterance.clear();
+                discardAudio = true;
                 ++_consecutiveFaults;
                 logger::warn("[sherpa] decode fault #{} (consecutive)", _consecutiveFaults);
                 if (_consecutiveFaults >= kFaultThreshold) {
@@ -818,9 +812,21 @@ namespace VSC
             _consecutiveFaults = 0;  // clear on any clean decode
 
             // ---- Dispatch phrase ------------------------------------------------
-            if (!transcript.empty() && _onPhrase && !_stop.load()) {
-                logger::info("[sherpa] heard '{}'", transcript);
-                _onPhrase(transcript);
+            if (_collectAudio && !discardAudio) {
+                if (utterance.size() + floatBuf.size() <= PersonalVoice::MaxSamples)
+                    utterance.insert(utterance.end(), floatBuf.begin(), floatBuf.end());
+                else {
+                    utterance.clear();
+                    discardAudio = true;
+                }
+            }
+            if (endpoint) {
+                if ((!transcript.empty() || !utterance.empty()) && _onPhrase && !_stop.load()) {
+                    if (!transcript.empty()) logger::info("[sherpa] heard '{}'", transcript);
+                    _onPhrase(transcript, utterance);
+                }
+                utterance.clear();
+                discardAudio = false;
             }
         }
     }

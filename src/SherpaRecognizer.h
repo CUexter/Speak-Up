@@ -34,13 +34,14 @@
 // ============================================================================
 
 #include "PCH.h"
-#include "SherpaLoader.h"
+#include "StreamingModel.h"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -51,12 +52,12 @@ namespace VSC
     class SherpaRecognizer
     {
     public:
-        using PhraseHandler = std::function<void(const std::string&)>;
+        using PhraseHandler = std::function<void(const std::string&, std::span<const float>)>;
 
         static SherpaRecognizer& Get();
 
         // Begin async init (stage assets, load sherpa, start mic). Safe once.
-        void Start(PhraseHandler a_onPhrase);
+        void Start(PhraseHandler a_onPhrase, bool collectAudio);
 
         // No-op for sherpa (open-vocab); stores phrases for future hotword wiring.
         void SetGrammar(const std::vector<std::string>& a_phrases);
@@ -151,8 +152,7 @@ namespace VSC
 
         // Cached recognizer config for self-heal rebuilds.
         // String members hold backing storage for the C string pointers in the config.
-        struct CfgStorage {
-            std::string enc, dec, joi, tok;
+        struct CfgStorage : StreamingModelFiles {
             std::string bpeVocab;   // path to bpe.vocab (for hotword tokenization)
             std::string hotwords;   // newline-joined hotword phrases (backing for hotwords_buf)
         };
@@ -193,6 +193,7 @@ namespace VSC
         int _consecutiveFaults = 0;
 
         PhraseHandler               _onPhrase;
+        bool                        _collectAudio = false;
         std::unique_ptr<MicCapture> _mic;
         std::thread                 _worker;
         std::thread                 _consumer;
